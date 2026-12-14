@@ -1,0 +1,685 @@
+#!/bin/sh
+# git-tuck: back up untracked project files to a private Git repository.
+set -u
+
+VERSION=2.0.0
+TUCK_HOME=${TUCK_HOME:-"$HOME/.git-tuck"}
+STORE="$TUCK_HOME/store.git"
+SCRIPT="$TUCK_HOME/git-tuck"
+LIST_FILE=.tuck
+BEGIN_MARK='# >>> git-tuck'
+END_MARK='# <<< git-tuck'
+HOOKS="pre-commit commit-msg post-commit"
+SECRET_NAMES='(^|/)(\.env(\..*)?|[^/]*\.env|[^/]*\.(jks|keystore|pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa)[^/]*|local\.properties|google-services\.json)$'
+SECRET_CONTENT='BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40}|glpat-[A-Za-z0-9_-]{20}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{32}'
+TAB=$(printf '\t')
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'tuck: %s\n' "$*" >&2; }
+die() { warn "$*"; exit 1; }
+
+gcfg() { git config --global --get "$1" 2>/dev/null; }
+store() { git --git-dir="$STORE" "$@"; }
+work() { git --git-dir="$STORE" --work-tree="$ROOT" -c core.quotepath=false "$@"; }
+remote_git() {
+    GIT_TERMINAL_PROMPT=${GIT_TERMINAL_PROMPT:-1} git --git-dir="$STORE" "$@"
+}
+
+clean_name() {
+    printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' |
+        sed -e 's/\.\.*/./g' -e 's/^[.-]*//' -e 's/[.-]*$//' -e 's/\.lock$/-lock/'
+}
+
+ask() {
+    printf '%s' "$1" >&2
+    [ -n "${2:-}" ] && printf ' [%s]' "$2" >&2
+    printf ': ' >&2
+    REPLY=
+    read -r REPLY || true
+    [ -n "$REPLY" ] || REPLY=${2:-}
+}
+
+need_setup() {
+    [ -d "$STORE" ] && store remote get-url origin >/dev/null 2>&1 ||
+        die "not set up yet. Run: git tuck setup"
+}
+
+need_project() {
+    ROOT=$(git rev-parse --show-toplevel 2>/dev/null) ||
+        die "run this inside a Git project (or run 'git init' first)"
+    LIST="$ROOT/$LIST_FILE"
+}
+
+default_name() {
+    url=$(git -C "$ROOT" config --get remote.origin.url 2>/dev/null | tr '\\' '/')
+    url=${url%/}
+    url=${url%.git}
+    [ -n "$url" ] || url=$ROOT
+    clean_name "${url##*[/:]}"
+}
+
+load_project() {
+    need_setup
+    need_project
+    NAME=${NAME_ARG:-$(git -C "$ROOT" config --get tuck.name 2>/dev/null)}
+    [ -n "$NAME" ] || NAME=$(default_name)
+    NAME=$(clean_name "$NAME")
+    [ -n "$NAME" ] || die "cannot work out a project name; use: git tuck init --name NAME"
+    COMPUTER=$(gcfg tuck.computer)
+    BRANCH="$NAME/$COMPUTER"
+}
+
+need_init() {
+    load_project
+    [ -f "$LIST" ] || die "this project is not tucked yet. Run: git tuck init"
+}
+
+paths() { [ -f "$LIST" ] && tr -d '\r' < "$LIST" | sed -e '/^#/d' -e '/^$/d'; }
+
+# Turns a path typed by the user into one relative to the project root.
+rel_path() {
+    p=$(printf '%s' "$1" | tr '\\' '/')
+    case $p in
+        /*|[A-Za-z]:*) die "use a path relative to the project: $1" ;;
+    esac
+    p=${p#./}
+    p=${p%/}
+    p="${GIT_PREFIX:-}$p"
+    case "/$p/" in
+        */../*|*/./*|*//*|*/.git/*) die "path not allowed: $1" ;;
+    esac
+    [ -n "$p" ] || die "give a file or folder, not the whole project"
+    printf '%s' "$p"
+}
+
+is_tracked() { [ -n "$(git -C "$ROOT" ls-files -- ":(literal)$1" | head -n 1)" ]; }
+
+strip_block() {
+    [ -f "$1" ] || return 0
+    sed "/^$BEGIN_MARK\$/,/^$END_MARK\$/d" "$1" > "$1.tucktmp" && cat "$1.tucktmp" > "$1"
+    rm -f "$1.tucktmp"
+}
+
+exclude_file() {
+    f=$(git -C "$ROOT" rev-parse --git-path info/exclude)
+    case $f in /*|[A-Za-z]:*) printf '%s' "$f" ;; *) printf '%s' "$ROOT/$f" ;; esac
+}
+
+write_exclude() {
+    f=$(exclude_file)
+    mkdir -p "$(dirname "$f")"
+    strip_block "$f"
+    [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ] && echo >> "$f"
+    {
+        say "$BEGIN_MARK"
+        say "/$LIST_FILE"
+        paths | sed -e 's/[][*?\\]/\\&/g' -e 's|^|/|'
+        say "$END_MARK"
+    } >> "$f"
+}
+
+hooks_dir() {
+    d=$(git -C "$ROOT" rev-parse --git-path hooks)
+    case $d in /*|[A-Za-z]:*) printf '%s' "$d" ;; *) printf '%s' "$ROOT/$d" ;; esac
+}
+
+install_hooks() {
+    custom=$(git -C "$ROOT" config --get core.hooksPath)
+    if [ -n "$custom" ]; then
+        warn "this project uses its own hooks folder ($custom), e.g. Husky."
+        warn "Tuck left it alone: no automatic backup or commit checks here. Run 'git tuck' yourself."
+        return 0
+    fi
+    dir=$(hooks_dir)
+    mkdir -p "$dir"
+    for hook in $HOOKS; do
+        f="$dir/$hook"
+        strip_block "$f"
+        if [ -s "$f" ] && ! head -n 1 "$f" | grep -Eq '^#!.*[/ ](sh|bash|dash|zsh)( |$)'; then
+            warn "existing $hook hook is not a shell script; left unchanged"
+            continue
+        fi
+        [ -s "$f" ] || say '#!/bin/sh' > "$f"
+        {
+            head -n 1 "$f"
+            say "$BEGIN_MARK"
+            case $hook in
+                post-commit) say "sh \"$SCRIPT\" hook $hook \"\$@\" || true" ;;
+                *) say "sh \"$SCRIPT\" hook $hook \"\$@\" || exit 1" ;;
+            esac
+            say "$END_MARK"
+            tail -n +2 "$f"
+        } > "$f.tucktmp"
+        cat "$f.tucktmp" > "$f"
+        rm -f "$f.tucktmp"
+        chmod +x "$f"
+    done
+}
+
+# Writes the current state of the listed files as a tree and prints its id.
+snapshot_tree() {
+    tmp=$(mktemp -d) || die "cannot create a temporary folder"
+    export GIT_INDEX_FILE="$tmp/index"
+    { say "$LIST_FILE"; paths; } | while IFS= read -r p; do
+        [ -e "$ROOT/$p" ] || continue
+        work -C "$ROOT" add -f -- ":(literal)$p" >/dev/null 2>&1 || warn "could not read: $p"
+    done
+    work ls-files -s > "$tmp/files"
+    while IFS="$TAB" read -r info file; do
+        mode=${info%% *}
+        blob=${info#* }
+        blob=${blob%% *}
+        reason=
+        if [ "$mode" = 160000 ]; then
+            reason="nested Git repository"
+        elif printf '%s\n' "$file" | grep -Eiq "$SECRET_NAMES"; then
+            reason="looks like a secret file"
+        elif store cat-file blob "$blob" | grep -Eq -e "$SECRET_CONTENT"; then
+            reason="contains what looks like a key or token"
+        fi
+        if [ -n "$reason" ]; then
+            work update-index --force-remove -- "$file"
+            warn "skipped $file ($reason)"
+        fi
+    done < "$tmp/files"
+    work write-tree
+    unset GIT_INDEX_FILE
+    rm -rf "$tmp"
+}
+
+fetch_branch() {
+    remote_git fetch --quiet origin "+refs/heads/$1:refs/remotes/origin/$1"
+}
+
+# 0: the branch is on the remote, 2: it is not, anything else: unreachable.
+remote_has() {
+    remote_git ls-remote --exit-code --heads origin "refs/heads/$1" >/dev/null 2>&1
+}
+
+save_snapshot() {
+    parent=$(store rev-parse -q --verify "refs/heads/$BRANCH")
+    if [ -z "$parent" ]; then
+        remote_has "$BRANCH"
+        case $? in
+            0) die "a backup of '$NAME' from '$COMPUTER' already exists. Run 'git tuck restore' first, or pick another name with 'git tuck init --name NAME'" ;;
+            2) ;;
+            *) die "cannot reach the backup to check it before the first push. Run: git tuck doctor" ;;
+        esac
+    fi
+    tree=$(snapshot_tree)
+    [ -n "$tree" ] || die "could not build the backup"
+    if [ -n "$parent" ] && [ "$(store rev-parse "$parent^{tree}")" = "$tree" ]; then
+        return 1
+    fi
+    commit=$(store commit-tree "$tree" ${parent:+-p "$parent"} -m "${1:-backup from $COMPUTER}") ||
+        die "could not save the backup"
+    store update-ref "refs/heads/$BRANCH" "$commit"
+}
+
+send() {
+    [ "$(store rev-parse -q --verify "refs/heads/$BRANCH")" = \
+      "$(store rev-parse -q --verify "refs/remotes/origin/$BRANCH")" ] && return 0
+    remote_git push --quiet origin "refs/heads/$BRANCH:refs/heads/$BRANCH"
+}
+
+cmd_push() {
+    msg=
+    [ "${1:-}" = -m ] && msg=${2:-}
+    need_init
+    if save_snapshot "$msg"; then saved=1; else saved=0; fi
+    store rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null || return 0
+    if send; then
+        if [ "$saved" = 1 ]; then say "Backed up $NAME."; else say "Already up to date."; fi
+    else
+        die "saved on this computer, but the push failed. It will retry next time. Run: git tuck doctor"
+    fi
+}
+
+cmd_hook() {
+    hook=$1
+    shift
+    case $hook in
+        commit-msg)
+            pattern=$(gcfg tuck.block)
+            [ -n "$pattern" ] || return 0
+            if sed '/^#/d' "$1" | grep -Eiq -e "$pattern"; then
+                die "commit stopped: the message matches your blocked words. Edit it and commit again."
+            fi
+            ;;
+        pre-commit)
+            need_project
+            added=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=A)
+            [ -n "$added" ] || return 0
+            { say "$LIST_FILE"; paths; } | while IFS= read -r p; do
+                printf '%s\n' "$added" | P="$p" awk '$0 == ENVIRON["P"] || index($0, ENVIRON["P"] "/") == 1 { print; found = 1 } END { exit !found }' >&2 && exit 9
+            done
+            [ $? -ne 9 ] || die "commit stopped: the file above is tucked. Unstage it with: git restore --staged <file>"
+            ;;
+        post-commit)
+            unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+            need_init
+            save_snapshot "" || true
+            export GIT_TERMINAL_PROMPT=0
+            export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=10}"
+            # Pushed in the background so that being offline never delays a commit.
+            if [ -n "${TUCK_SYNC:-}" ]; then
+                send >> "$TUCK_HOME/push.log" 2>&1
+            else
+                send >> "$TUCK_HOME/push.log" 2>&1 </dev/null &
+            fi
+            ;;
+    esac
+}
+
+block_pattern() {
+    words=$(printf '%s' "$1" | tr ',' '\n' | sed -e 's/^ *//' -e 's/ *$//' -e '/^$/d' \
+        -e 's/[][\.*^$(){}?+|]/\\&/g' | paste -s -d '|' -)
+    [ -n "$words" ] && printf '%s' "co-authored-by:.*($words)|generated (with|by).*($words)|($words)-session:"
+}
+
+cmd_setup() {
+    url=${1:-}
+    if [ -z "$url" ]; then
+        say "Where should backups go? A private repository URL, or a folder (USB drive, server share)."
+        ask "Destination" "$(store remote get-url origin 2>/dev/null)"
+        url=$REPLY
+    fi
+    [ -n "$url" ] || die "a destination is required"
+
+    case $url in
+        *://*|*@*:*) ;;
+        *)
+            url=$(printf '%s' "$url" | tr '\\' '/')
+            case $url in "~/"*) url="$HOME/${url#??}" ;; esac
+            if [ ! -e "$url" ] || { [ -d "$url" ] && [ -z "$(ls -A "$url")" ]; }; then
+                git init --quiet --bare "$url" || die "cannot create $url"
+                say "Created a new backup repository at $url"
+            fi
+            url=$(cd "$url" && pwd) || die "cannot open that folder"
+            command -v cygpath >/dev/null 2>&1 && url=$(cygpath -m "$url")
+            ;;
+    esac
+
+    say "Testing the connection..."
+    git ls-remote "$url" >/dev/null || die "cannot reach $url. Check that the repository exists and you are signed in."
+
+    ask "Name for this computer" "$(gcfg tuck.computer || clean_name "$(hostname)")"
+    computer=$(clean_name "$REPLY")
+    [ -n "$computer" ] || die "that computer name has no usable characters"
+
+    say "Files and folders to tuck in every project, separated by spaces."
+    ask "Defaults (optional)" "$(gcfg tuck.defaults)"
+    defaults=$REPLY
+
+    say "Tool or bot names to keep out of commit messages, separated by commas."
+    ask "Blocked words (optional, Enter keeps the current rule)"
+    pattern=$(block_pattern "$REPLY")
+
+    mkdir -p "$TUCK_HOME" || die "cannot create $TUCK_HOME"
+    [ -d "$STORE" ] || git init --quiet --bare "$STORE" || die "cannot create the local store"
+    store config core.autocrlf false
+    store config user.name git-tuck
+    store config user.email git-tuck@localhost
+    store remote remove origin 2>/dev/null
+    store remote add origin "$url"
+    [ "$0" -ef "$SCRIPT" ] || cp "$0" "$SCRIPT" || die "cannot install the script"
+
+    git config --global tuck.computer "$computer"
+    git config --global tuck.defaults "$defaults"
+    [ -z "$pattern" ] || git config --global tuck.block "$pattern"
+    home=$TUCK_HOME
+    command -v cygpath >/dev/null 2>&1 && home=$(cygpath -m "$home")
+    git config --global alias.tuck "!sh \"$home/git-tuck\""
+    say "Done. Now, inside a project, run: git tuck init"
+}
+
+candidates() {
+    for p in "$ROOT"/.[!.]* "$ROOT"/*.md "$ROOT"/specs; do
+        [ -e "$p" ] || continue
+        p=${p#"$ROOT"/}
+        case $p in
+            .git|.gitignore|.gitattributes|.github|.gradle|.idea|.vscode|.kotlin|.vs|.venv|.next|.DS_Store|.tuck) continue ;;
+            README.md|CHANGELOG.md|CONTRIBUTING.md|LICENSE.md|SECURITY.md) continue ;;
+        esac
+        is_tracked "$p" && continue
+        printf '%s\n' "$p" | grep -Eiq "$SECRET_NAMES" && continue
+        paths | grep -Fxq -e "$p" && continue
+        say "$p"
+    done
+}
+
+add_to_list() {
+    paths | grep -Fxq -e "$1" && return 0
+    [ -s "$LIST" ] && [ -n "$(tail -c 1 "$LIST")" ] && echo >> "$LIST"
+    say "$1" >> "$LIST"
+}
+
+prepare_project() {
+    git -C "$ROOT" config tuck.name "$NAME"
+    [ -f "$LIST" ] || : > "$LIST"
+    for p in $(set -f; gcfg tuck.defaults); do
+        p=${p%/}
+        if is_tracked "$p"; then
+            warn "$p is tracked by this project, so it was not added"
+        else
+            add_to_list "$p"
+        fi
+    done
+}
+
+cmd_init() {
+    [ "${1:-}" = --name ] && NAME_ARG=${2:?--name needs a value}
+    load_project
+    owner=$(store config --get "tuckpath.$NAME.path")
+    if [ -n "$owner" ] && [ "$owner" != "$ROOT" ] && [ -f "$owner/$LIST_FILE" ]; then
+        die "the name '$NAME' is already used by $owner. Run: git tuck init --name OTHER"
+    fi
+    store config "tuckpath.$NAME.path" "$ROOT"
+    set -f
+    prepare_project
+    set +f
+    if [ -t 0 ]; then
+        candidates > "$TUCK_HOME/candidates"
+        while IFS= read -r p <&3; do
+            ask "Also tuck '$p'? (y/N)"
+            case $REPLY in [Yy]*) add_to_list "$p" ;; esac
+        done 3< "$TUCK_HOME/candidates"
+        rm -f "$TUCK_HOME/candidates"
+    fi
+    write_exclude
+    install_hooks
+    say "Tucked project '$NAME' on '$COMPUTER'."
+    cmd_list
+}
+
+cmd_add() {
+    [ $# -gt 0 ] || die "usage: git tuck add <path>..."
+    need_init
+    for arg in "$@"; do
+        p=$(rel_path "$arg") || exit 1
+        if is_tracked "$p"; then
+            die "$p is tracked by this project. Untrack it first: git rm -r --cached \"$p\""
+        fi
+        [ -e "$ROOT/$p" ] || warn "$p does not exist yet; it will be backed up once it does"
+        printf '%s\n' "$p" | grep -Eiq "$SECRET_NAMES" && warn "$p looks like a secret, so it will be hidden but not backed up"
+        add_to_list "$p"
+        say "Added $p"
+    done
+    write_exclude
+}
+
+cmd_remove() {
+    [ $# -gt 0 ] || die "usage: git tuck remove <path>..."
+    need_init
+    for arg in "$@"; do
+        p=$(rel_path "$arg") || exit 1
+        paths | grep -Fxq -e "$p" || die "not in the list: $p"
+        paths | grep -Fxv -e "$p" > "$LIST.tmp"
+        mv "$LIST.tmp" "$LIST"
+        say "Removed $p. The file stays on disk, earlier backups keep it, and Git can now see it."
+    done
+    write_exclude
+}
+
+cmd_list() {
+    need_init
+    paths | while IFS= read -r p; do
+        if [ -e "$ROOT/$p" ]; then say "  $p"; else say "  $p (not there yet)"; fi
+    done
+}
+
+cmd_status() {
+    need_init
+    tree=$(snapshot_tree)
+    say "Project '$NAME' on '$COMPUTER'"
+    base=$(store rev-parse -q --verify "refs/heads/$BRANCH")
+    if [ -z "$base" ]; then
+        say "Not backed up yet. Run: git tuck"
+        return 0
+    fi
+    changes=$(store -c core.quotepath=false diff-tree -r --name-status "$base" "$tree")
+    if [ -n "$changes" ]; then
+        say "Changed since the last backup:"
+        say "$changes"
+    else
+        say "No changes since the last backup."
+    fi
+    [ "$base" = "$(store rev-parse -q --verify "refs/remotes/origin/$BRANCH")" ] ||
+        say "Some backups are only on this computer. Run: git tuck"
+}
+
+cmd_log() {
+    need_init
+    store rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null || die "no backups yet"
+    store log --date=format:'%Y-%m-%d %H:%M' --format='%h  %ad  %s' "$@" "refs/heads/$BRANCH"
+}
+
+computers_of() {
+    heads=$(remote_git ls-remote --heads origin "refs/heads/$NAME/*") ||
+        die "cannot reach the backup. Run: git tuck doctor"
+    [ -z "$heads" ] || printf '%s\n' "$heads" | sed "s|.*refs/heads/$NAME/||"
+}
+
+cmd_computers() {
+    [ "${1:-}" = --name ] && NAME_ARG=${2:?--name needs a value}
+    load_project
+    found=$(computers_of) || exit 1
+    [ -n "$found" ] || die "no backups of '$NAME' yet. If it was saved under another name, add --name NAME"
+    say "Backups of '$NAME':"
+    printf '%s\n' "$found" | sed 's/^/  /'
+}
+
+cmd_restore() {
+    computer= date= overwrite= only=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --from) date=${2:?--from needs a date, YYYY-MM-DD}; shift ;;
+            --name) NAME_ARG=${2:?--name needs a value}; shift ;;
+            --computer) computer=${2:?--computer needs a name}; shift ;;
+            --overwrite) overwrite=1 ;;
+            -*) die "unknown option: $1" ;;
+            *) only="$only$1
+" ;;
+        esac
+        shift
+    done
+    load_project
+    found=$(computers_of) || exit 1
+    [ -n "$found" ] || die "no backups of '$NAME' yet. If it was saved under another name, add --name NAME"
+
+    # A first argument that names a computer is the source, anything else is a file.
+    first=$(printf '%s' "$only" | head -n 1)
+    if [ -z "$computer" ] && [ -n "$first" ] && printf '%s\n' "$found" | grep -Fxq -e "$first"; then
+        computer=$first
+        only=$(printf '%s' "$only" | tail -n +2)
+    fi
+    if [ -z "$computer" ]; then
+        if printf '%s\n' "$found" | grep -Fxq -e "$COMPUTER"; then
+            computer=$COMPUTER
+        elif [ "$(printf '%s\n' "$found" | wc -l)" -eq 1 ]; then
+            computer=$found
+        else
+            die "several computers have backups. Choose one: git tuck restore <computer> ($(printf '%s' "$found" | tr '\n' ' '))"
+        fi
+    fi
+    source="$NAME/$computer"
+    fetch_branch "$source" || die "no backup from '$computer'. See: git tuck computers"
+    rev="refs/remotes/origin/$source"
+    if [ -n "$date" ]; then
+        printf '%s' "$date" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' || die "write the date as YYYY-MM-DD"
+        rev=$(store rev-list -n 1 --until="$date 23:59:59" "$rev")
+        [ -n "$rev" ] || die "no backup on or before $date"
+    fi
+
+    wanted=
+    if [ -n "$only" ]; then
+        wanted=$(printf '%s\n' "$only" | while IFS= read -r p; do
+            [ -z "$p" ] && continue
+            rel_path "$p" || exit 1
+            echo
+        done) || exit 1
+    fi
+
+    tmp=$(mktemp -d) || die "cannot create a temporary folder"
+    store -c core.quotepath=false ls-tree -r "$rev" > "$tmp/files"
+    saved="$TUCK_HOME/saved/$(date +%Y%m%d-%H%M%S)-$$"
+    count=0 kept=0 matched=0
+    while IFS="$TAB" read -r info file; do
+        mode=${info%% *}
+        blob=${info##* }
+        if [ -n "$wanted" ]; then
+            printf '%s\n' "$wanted" | F="$file" awk '$0 == ENVIRON["F"] || index(ENVIRON["F"], $0 "/") == 1 { ok = 1 } END { exit !ok }' || continue
+        fi
+        matched=$((matched + 1))
+        case "/$file/" in */../*|*/.git/*) warn "skipped unsafe path: $file"; continue ;; esac
+        [ "$mode" = 120000 ] && { warn "skipped symbolic link: $file"; continue; }
+        dest="$ROOT/$file"
+        store cat-file blob "$blob" > "$tmp/blob" || die "the backup is damaged: $file"
+        if [ -e "$dest" ]; then
+            cmp -s "$tmp/blob" "$dest" && continue
+            if [ "$file" = "$LIST_FILE" ]; then
+                tr -d '\r' < "$tmp/blob" | while IFS= read -r p; do
+                    [ -z "$p" ] || add_to_list "$p"
+                done
+                continue
+            fi
+            if [ -z "$overwrite" ]; then
+                kept=$((kept + 1))
+                say "kept your $file (differs from the backup)"
+                continue
+            fi
+            mkdir -p "$(dirname "$saved/$file")" && cp "$dest" "$saved/$file" || die "cannot save a copy of $file"
+        fi
+        mkdir -p "$(dirname "$dest")" && cp "$tmp/blob" "$dest" || die "cannot write $file"
+        [ "$mode" = 100755 ] && chmod +x "$dest"
+        count=$((count + 1))
+    done < "$tmp/files"
+    rm -rf "$tmp"
+    [ -z "$wanted" ] || [ "$matched" -gt 0 ] || die "that file is not in the backup"
+
+    # Only a full restore of the latest backup may continue this computer's history.
+    if [ "$computer" = "$COMPUTER" ] && [ -z "$wanted$date" ]; then
+        store update-ref "refs/heads/$BRANCH" "$rev"
+    fi
+    set -f
+    prepare_project
+    set +f
+    store config "tuckpath.$NAME.path" "$ROOT"
+    write_exclude
+    install_hooks
+    say "Restored $count file(s) from '$computer'."
+    [ "$kept" = 0 ] || say "$kept file(s) were not replaced. Add --overwrite to replace them; a copy is kept."
+    [ ! -d "$saved" ] || say "Your previous versions are in $saved"
+}
+
+cmd_doctor() {
+    bad=0
+    ok() { say "  ok   $*"; }
+    fix() { say "  FIX  $*"; bad=1; }
+    ok "$(git --version)"
+    if [ -d "$STORE" ] && url=$(store remote get-url origin 2>/dev/null); then
+        ok "destination: $url"
+    else
+        fix "not set up. Run: git tuck setup"
+        return 1
+    fi
+    if GIT_TERMINAL_PROMPT=0 remote_git ls-remote origin >/dev/null 2>&1; then
+        ok "destination is reachable without typing a password"
+    else
+        fix "cannot reach it silently. Check the network or drive, then sign in: git ls-remote \"$url\""
+    fi
+    if [ -n "$(gcfg alias.tuck)" ]; then ok "'git tuck' is installed"; else fix "run setup again to restore 'git tuck'"; fi
+    if ROOT=$(git rev-parse --show-toplevel 2>/dev/null); then
+        load_project
+        if [ ! -f "$LIST" ]; then
+            fix "project not tucked. Run: git tuck init"
+        else
+            ok "project '$NAME' on '$COMPUTER'"
+            if [ -n "$(git -C "$ROOT" config --get core.hooksPath)" ]; then
+                say "  note custom hooks folder: run 'git tuck' yourself"
+            elif [ "$(grep -l "$BEGIN_MARK" "$(hooks_dir)"/* 2>/dev/null | wc -l)" -ge 3 ]; then
+                ok "hooks are installed"
+            else
+                fix "some hooks are missing. Run: git tuck init"
+            fi
+            tracked=$(paths | while IFS= read -r p; do is_tracked "$p" && say "$p"; done)
+            [ -z "$tracked" ] || fix "tracked by the project, so visible on its remote: $tracked"
+            local_tip=$(store rev-parse -q --verify "refs/heads/$BRANCH")
+            if [ -z "$local_tip" ]; then
+                fix "not backed up yet. Run: git tuck"
+            elif [ "$local_tip" != "$(store rev-parse -q --verify "refs/remotes/origin/$BRANCH")" ]; then
+                fix "backups waiting to be pushed. Run: git tuck (details in $TUCK_HOME/push.log)"
+            else
+                ok "last backup was pushed"
+            fi
+        fi
+    fi
+    return $bad
+}
+
+cmd_uninstall() {
+    unhide= all=
+    for a in "$@"; do
+        case $a in
+            --unhide) unhide=1 ;;
+            --all) all=1 ;;
+            *) die "usage: git tuck uninstall [--unhide] [--all]" ;;
+        esac
+    done
+    if ROOT=$(git rev-parse --show-toplevel 2>/dev/null); then
+        if [ -z "$(git -C "$ROOT" config --get core.hooksPath)" ]; then
+            for hook in $HOOKS; do strip_block "$(hooks_dir)/$hook"; done
+        fi
+        git -C "$ROOT" config --unset tuck.name
+        if [ -n "$unhide" ]; then
+            strip_block "$(exclude_file)"
+            say "Removed hooks. Git can see the tucked files again, so take care when committing."
+        else
+            say "Removed hooks. The files stay hidden from Git (use --unhide to show them)."
+        fi
+    elif [ -z "$all" ]; then
+        die "run this inside a project, or add --all"
+    fi
+    if [ -n "$all" ]; then
+        git config --global --unset alias.tuck
+        git config --global --remove-section tuck 2>/dev/null
+        say "Removed 'git tuck'. Your backups remain at the destination and in $TUCK_HOME."
+    fi
+}
+
+usage() {
+    cat <<HELP
+git tuck $VERSION: private backups for files your project does not track
+
+  git tuck setup [destination]   choose where backups go (run once)
+  git tuck init [--name NAME]    tuck the current project
+  git tuck [push] [-m MESSAGE]   back up now
+  git tuck add <path>...         include files or folders
+  git tuck remove <path>...      stop backing them up
+  git tuck list                  show what is included
+  git tuck status                show changes not yet backed up
+  git tuck log [-n N]            show backup history
+  git tuck computers             show which computers have backups
+  git tuck restore [computer] [path...] [--from YYYY-MM-DD] [--overwrite]
+  git tuck doctor                find problems and how to fix them
+  git tuck uninstall [--unhide] [--all]
+HELP
+}
+
+NAME_ARG=
+cmd=${1:-push}
+[ $# -eq 0 ] || shift
+case $cmd in
+    # Hooks need the Git environment as it is.
+    hook) cmd_hook "$@"; exit ;;
+esac
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+[ -z "${GIT_PREFIX:-}" ] || cd "$GIT_PREFIX" || exit 1
+case $cmd in
+    setup|init|add|remove|list|status|log|computers|restore|doctor|uninstall) "cmd_$cmd" "$@" ;;
+    push) cmd_push "$@" ;;
+    -m) cmd_push -m "$@" ;;
+    help|-h|--help) usage ;;
+    version|--version) say "$VERSION" ;;
+    *) die "unknown command '$cmd'. See: git tuck help" ;;
+esac
