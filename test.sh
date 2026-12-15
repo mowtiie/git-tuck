@@ -99,5 +99,66 @@ check "add to a list with no final newline" grep -qx notes.md .tuck
 check "uninstall" git tuck uninstall --all
 check "hooks are cleaned" not grep -rq git-tuck .git/hooks
 
+new_computer() {
+    export HOME="$T/$1"
+    mkdir -p "$HOME"
+    git config --global init.defaultBranch main
+    git config --global user.name tester
+    git config --global user.email tester@example.com
+}
+in_enc() { git --git-dir="$T/enc.git" ls-tree -r --name-only "$1" | grep -Fxq -e "$2"; }
+no_plaintext() { ! git --git-dir="$T/enc.git" cat-file --batch-all-objects --batch | grep -aq PLAN-9317; }
+commits() { git tuck log | wc -l | tr -d ' '; }
+
+if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
+    new_computer enc1
+    check "setup with encryption" sh -c "printf 'pc1\nAGENTS.md\n\ny\n\n' | sh '$SOURCE' setup '$T/enc.git'"
+    check "key file was created" test -s "$HOME/.git-tuck/key.txt"
+    git init -q "$T/enc app" && cd "$T/enc app" || exit 1
+    echo "PLAN-9317 rules" > AGENTS.md
+    git tuck init >/dev/null 2>&1
+    check "encrypted first backup" git tuck
+    check "backup holds the encrypted file" in_enc enc-app/pc1 AGENTS.md.age
+    check "backup has the format marker" in_enc enc-app/pc1 .tuck-format
+    check "backup has no plain file" not in_enc enc-app/pc1 AGENTS.md
+    check "no plain text anywhere in the destination" no_plaintext
+    EXPECT="Already up to date"; check "unchanged files make no new backup" has git tuck
+    echo "second PLAN-9317 line" >> AGENTS.md
+    check "changed file is backed up" git tuck
+    check "history has two backups" test "$(commits)" = 2
+    rm "$HOME"/.git-tuck/enc-cache-*
+    check "backup works after losing the cache" git tuck
+    check "doctor shows the key" sh -c "git tuck doctor | grep -q 'key ID'"
+
+    mv "$HOME/.git-tuck/key.txt" "$T/key.saved"
+    echo "third line" >> AGENTS.md
+    check "backup refuses without the key" not git tuck
+    check "nothing plain was pushed without the key" no_plaintext
+    mv "$T/key.saved" "$HOME/.git-tuck/key.txt"
+    check "backup works once the key is back" git tuck
+
+    new_computer enc2
+    check "setup on a second computer with the copied key" sh -c "printf 'pc2\nAGENTS.md\n\ny\n$T/enc1/.git-tuck/key.txt\n' | sh '$SOURCE' setup '$T/enc.git'"
+    git init -q "$T/enc2/app" && cd "$T/enc2/app" || exit 1
+    git tuck init >/dev/null 2>&1
+    check "restore an encrypted backup" git tuck restore pc1 --name enc-app
+    check "restored file is readable" grep -q "third line" AGENTS.md
+
+    new_computer enc3
+    check "setup without encryption" sh -c "printf 'pc3\nAGENTS.md\n\n\n' | sh '$SOURCE' setup '$T/enc.git'"
+    git init -q "$T/enc3/app" && cd "$T/enc3/app" || exit 1
+    git tuck init >/dev/null 2>&1
+    check "restore without the key is refused" not git tuck restore pc1 --name enc-app
+
+    new_computer enc4
+    check "setup with a different key" sh -c "printf 'pc4\nAGENTS.md\n\ny\n\n' | sh '$SOURCE' setup '$T/enc.git'"
+    git init -q "$T/enc4/app" && cd "$T/enc4/app" || exit 1
+    git tuck init >/dev/null 2>&1
+    check "restore with the wrong key is refused" not git tuck restore pc1 --name enc-app
+    check "nothing was written by a failed restore" test ! -e AGENTS.md
+else
+    echo "skip  encryption tests (age is not installed)"
+fi
+
 [ -n "${KEEP:-}" ] && echo "$T" || rm -rf "$T"
 exit $FAILED

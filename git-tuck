@@ -13,6 +13,11 @@ HOOKS="pre-commit commit-msg post-commit"
 SECRET_NAMES='(^|/)(\.env(\..*)?|[^/]*\.env|[^/]*\.(jks|keystore|pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa)[^/]*|local\.properties|google-services\.json)$'
 SECRET_CONTENT='BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40}|glpat-[A-Za-z0-9_-]{20}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{32}'
 TAB=$(printf '\t')
+KEY_FILE="$TUCK_HOME/key.txt"
+RECIPIENTS_FILE="$TUCK_HOME/recipients.txt"
+MARKER_FILE=.tuck-format
+MARKER_TEXT=age-1
+ENC_SUFFIX=.age
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'tuck: %s\n' "$*" >&2; }
@@ -156,8 +161,61 @@ install_hooks() {
     done
 }
 
+encrypting() { [ "$(gcfg tuck.encrypt)" = true ]; }
+
+key_id() { git hash-object --no-filters "$RECIPIENTS_FILE" | cut -c1-8; }
+
+encryption_ready() {
+    command -v age >/dev/null 2>&1 || {
+        warn "encryption is on but age is not installed. Install it, or turn encryption off with: git tuck setup"
+        return 1
+    }
+    [ -s "$KEY_FILE" ] && [ -s "$RECIPIENTS_FILE" ] || {
+        warn "encryption is on but the key is missing ($KEY_FILE). Put it back, or run: git tuck setup"
+        return 1
+    }
+}
+
+decryption_ready() {
+    command -v age >/dev/null 2>&1 && [ -s "$KEY_FILE" ] && return 0
+    warn "this backup is encrypted. It needs age installed and the key file at $KEY_FILE"
+    return 1
+}
+
+# Prints the encrypted blob for a plaintext blob, reusing an earlier one when the content is unchanged.
+encrypt_blob() {
+    enc=$(grep "^$1 " "$ENC_CACHE" 2>/dev/null | tail -n 1 | cut -d' ' -f2)
+    if [ -n "$enc" ] && store cat-file -e "$enc" 2>/dev/null; then
+        printf '%s' "$enc"
+        return 0
+    fi
+    store cat-file blob "$1" | age -R "$RECIPIENTS_FILE" -o "$2" 2>/dev/null || return 1
+    enc=$(store hash-object -t blob -w "$2") || return 1
+    printf '%s %s\n' "$1" "$enc" >> "$ENC_CACHE"
+    printf '%s' "$enc"
+}
+
+# Replaces the staged files with encrypted copies named FILE.age, plus a format marker.
+encrypt_index() {
+    work ls-files -s > "$tmp/files"
+    : > "$tmp/enc-info"
+    ENC_CACHE="$TUCK_HOME/enc-cache-$(key_id)"
+    while IFS="$TAB" read -r info file; do
+        mode=${info%% *}
+        blob=${info#* }
+        blob=${blob%% *}
+        enc=$(encrypt_blob "$blob" "$tmp/enc") || { warn "could not encrypt $file"; return 1; }
+        printf '%s %s\t%s\n' "$mode" "$enc" "$file$ENC_SUFFIX" >> "$tmp/enc-info"
+    done < "$tmp/files"
+    marker=$(printf '%s\n' "$MARKER_TEXT" | store hash-object -w --stdin) || return 1
+    printf '100644 %s\t%s\n' "$marker" "$MARKER_FILE" >> "$tmp/enc-info"
+    export GIT_INDEX_FILE="$tmp/index-enc"
+    work update-index --add --index-info < "$tmp/enc-info"
+}
+
 # Writes the current state of the listed files as a tree and prints its id.
 snapshot_tree() {
+    if encrypting && ! encryption_ready; then return 1; fi
     tmp=$(mktemp -d) || die "cannot create a temporary folder"
     export GIT_INDEX_FILE="$tmp/index"
     { say "$LIST_FILE"; paths; } | while IFS= read -r p; do
@@ -182,6 +240,11 @@ snapshot_tree() {
             warn "skipped $file ($reason)"
         fi
     done < "$tmp/files"
+    if encrypting && ! encrypt_index; then
+        unset GIT_INDEX_FILE
+        rm -rf "$tmp"
+        return 1
+    fi
     work write-tree
     unset GIT_INDEX_FILE
     rm -rf "$tmp"
@@ -277,6 +340,35 @@ block_pattern() {
     [ -n "$words" ] && printf '%s' "co-authored-by:.*($words)|generated (with|by).*($words)|($words)-session:"
 }
 
+setup_encryption() {
+    current=
+    ! encrypting || current=y
+    ask "Encrypt backups with age? (y/N)" "$current"
+    case $REPLY in
+        [Yy]*) ;;
+        *) git config --global tuck.encrypt false; return 0 ;;
+    esac
+    command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 ||
+        die "age is not installed. Install it first: https://github.com/FiloSottile/age#installation"
+    if [ ! -s "$KEY_FILE" ]; then
+        ask "Existing key file to use (Enter creates a new key)"
+        if [ -n "$REPLY" ]; then
+            src=$(printf '%s' "$REPLY" | tr '\\' '/')
+            age-keygen -y "$src" >/dev/null 2>&1 || die "that is not an age key file: $src"
+            cp "$src" "$KEY_FILE" || die "cannot copy the key"
+        else
+            age-keygen -pq=false -o "$KEY_FILE" >/dev/null 2>&1 ||
+                age-keygen -o "$KEY_FILE" >/dev/null 2>&1 || die "cannot create a key"
+            say "Created a new key. Keep a copy in a password manager: without it the backups cannot be restored."
+        fi
+        chmod 600 "$KEY_FILE" 2>/dev/null
+    fi
+    age-keygen -y "$KEY_FILE" > "$RECIPIENTS_FILE" 2>/dev/null && [ -s "$RECIPIENTS_FILE" ] ||
+        die "the key file is not valid: $KEY_FILE"
+    git config --global tuck.encrypt true
+    say "Encryption is on. Key file: $KEY_FILE (ID $(key_id))"
+}
+
 cmd_setup() {
     url=${1:-}
     if [ -z "$url" ]; then
@@ -316,6 +408,7 @@ cmd_setup() {
     pattern=$(block_pattern "$REPLY")
 
     mkdir -p "$TUCK_HOME" || die "cannot create $TUCK_HOME"
+    setup_encryption
     [ -d "$STORE" ] || git init --quiet --bare "$STORE" || die "cannot create the local store"
     store config core.autocrlf false
     store config user.name git-tuck
@@ -431,6 +524,7 @@ cmd_list() {
 cmd_status() {
     need_init
     tree=$(snapshot_tree)
+    [ -n "$tree" ] || die "could not check the files"
     say "Project '$NAME' on '$COMPUTER'"
     base=$(store rev-parse -q --verify "refs/heads/$BRANCH")
     if [ -z "$base" ]; then
@@ -520,6 +614,12 @@ cmd_restore() {
         done) || exit 1
     fi
 
+    encrypted=
+    if [ -n "$(store ls-tree --name-only "$rev" -- "$MARKER_FILE")" ]; then
+        encrypted=1
+        decryption_ready || exit 1
+    fi
+
     tmp=$(mktemp -d) || die "cannot create a temporary folder"
     store -c core.quotepath=false ls-tree -r "$rev" > "$tmp/files"
     saved="$TUCK_HOME/saved/$(date +%Y%m%d-%H%M%S)-$$"
@@ -527,6 +627,13 @@ cmd_restore() {
     while IFS="$TAB" read -r info file; do
         mode=${info%% *}
         blob=${info##* }
+        if [ -n "$encrypted" ]; then
+            [ "$file" = "$MARKER_FILE" ] && continue
+            case $file in
+                *"$ENC_SUFFIX") file=${file%"$ENC_SUFFIX"} ;;
+                *) warn "skipped unexpected file: $file"; continue ;;
+            esac
+        fi
         if [ -n "$wanted" ]; then
             printf '%s\n' "$wanted" | F="$file" awk '$0 == ENVIRON["F"] || index(ENVIRON["F"], $0 "/") == 1 { ok = 1 } END { exit !ok }' || continue
         fi
@@ -534,7 +641,12 @@ cmd_restore() {
         case "/$file/" in */../*|*/.git/*) warn "skipped unsafe path: $file"; continue ;; esac
         [ "$mode" = 120000 ] && { warn "skipped symbolic link: $file"; continue; }
         dest="$ROOT/$file"
-        store cat-file blob "$blob" > "$tmp/blob" || die "the backup is damaged: $file"
+        if [ -n "$encrypted" ]; then
+            store cat-file blob "$blob" | age -d -i "$KEY_FILE" > "$tmp/blob" 2>/dev/null ||
+                die "cannot decrypt $file. Is this the key that made the backup? Compare with: git tuck doctor"
+        else
+            store cat-file blob "$blob" > "$tmp/blob" || die "the backup is damaged: $file"
+        fi
         if [ -e "$dest" ]; then
             cmp -s "$tmp/blob" "$dest" && continue
             if [ "$file" = "$LIST_FILE" ]; then
@@ -589,6 +701,13 @@ cmd_doctor() {
         fix "cannot reach it silently. Check the network or drive, then sign in: git ls-remote \"$url\""
     fi
     if [ -n "$(gcfg alias.tuck)" ]; then ok "'git tuck' is installed"; else fix "run setup again to restore 'git tuck'"; fi
+    if encrypting; then
+        if encryption_ready 2>/dev/null; then
+            ok "encryption is on (key ID $(key_id); it must match on every computer)"
+        else
+            fix "encryption is on but age or the key is missing: $KEY_FILE"
+        fi
+    fi
     if ROOT=$(git rev-parse --show-toplevel 2>/dev/null); then
         load_project
         if [ ! -f "$LIST" ]; then

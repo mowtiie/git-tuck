@@ -32,8 +32,17 @@ After that, every commit backs up automatically.
 | `git tuck doctor` | Find problems |
 | `git tuck help` | All commands |
 
+## Encryption
+
+Optional, and needs [age](https://github.com/FiloSottile/age#installation). Answer `y` to "Encrypt backups" in `setup`, before your first backup.
+
+- Tuck creates a key at `~/.git-tuck/key.txt`. **Keep a copy of it (a password manager works). Without it, backups cannot be restored.**
+- On another computer, give `setup` the path to that key file.
+- File contents are encrypted. File names are not.
+- If `age` or the key is missing, backups stop. They are never saved unencrypted.
+
 ## Notes
 
-- Backups are not encrypted. Use a private destination.
+- Backups are not encrypted unless you turn that on. Use a private destination.
 - Files that look like secrets are skipped. The check is basic.
 - Backup only, not two-way sync.
