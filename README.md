@@ -40,6 +40,7 @@ Optional, and needs [age](https://github.com/FiloSottile/age#installation). Answ
 - On another computer, give `setup` the path to that key file.
 - File contents are encrypted. File names are not.
 - If `age` or the key is missing, backups stop. They are never saved unencrypted.
+- Turned encryption on after backing up? Old backups stay readable. `git tuck seal` replaces them with one encrypted backup of the current files.
 
 ## Notes
 

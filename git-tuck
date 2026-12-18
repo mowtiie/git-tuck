@@ -724,6 +724,54 @@ cmd_restore() {
     [ ! -d "$saved_dir" ] || say "Your previous versions are in $saved_dir"
 }
 
+# True when every file in the backup $1 is an age file that this computer's key opens.
+encrypted_tree_opens() {
+    [ -n "$(store ls-tree --name-only "$1" -- "$MARKER_FILE")" ] || return 1
+    [ "$(store ls-tree -r --name-only "$1" | wc -l)" -gt 1 ] || return 1
+    store ls-tree -r "$1" | while IFS="$TAB" read -r info file; do
+        case $file in
+            "$MARKER_FILE") ;;
+            *"$ENC_SUFFIX") store cat-file blob "${info##* }" | age -d -i "$KEY_FILE" >/dev/null 2>&1 || exit 1 ;;
+            *) exit 1 ;;
+        esac
+    done
+}
+
+cmd_seal() {
+    confirmed=
+    case ${1:-} in
+        --yes) confirmed=1 ;;
+        '') ;;
+        *) die "usage: git tuck seal [--yes]" ;;
+    esac
+    need_init
+    encrypting || die "encryption is off. Turn it on first with: git tuck setup"
+    encryption_ready || exit 1
+    save_snapshot "" || true
+    tip=$(store rev-parse -q --verify "refs/heads/$BRANCH") || die "nothing to seal yet"
+    encrypted_tree_opens "$tip" || die "the latest backup does not open with your key, so nothing was changed"
+    if [ -z "$confirmed" ]; then
+        say "This replaces every earlier backup of '$NAME' from '$COMPUTER' with one encrypted backup of the files as they are now."
+        say "Older versions, and files that are no longer on disk, are gone for good. Other computers' backups are not touched."
+        ask "Type yes to continue"
+        [ "$REPLY" = yes ] || die "cancelled, nothing was changed"
+    fi
+    sealed=$(store commit-tree "$tip^{tree}" -m "sealed backup from $COMPUTER") || die "could not save the sealed backup"
+    remote_git push --quiet --force origin "$sealed:refs/heads/$BRANCH" ||
+        die "cannot reach the destination, so nothing was changed. Run: git tuck doctor"
+    store update-ref "refs/heads/$BRANCH" "$sealed"
+    store update-ref "refs/remotes/origin/$BRANCH" "$sealed"
+    store reflog expire --expire=now --all 2>/dev/null
+    store gc --quiet --prune=now 2>/dev/null
+    url=$(store remote get-url origin)
+    if [ -d "$url" ]; then
+        git --git-dir="$url" gc --quiet --prune=now 2>/dev/null || warn "could not clean the destination; run 'git gc --prune=now' in it"
+        say "Sealed '$NAME': one encrypted backup, and the old copies were removed from the destination."
+    else
+        say "Sealed '$NAME'. The destination is a hosted service, so it may keep the old copies for a while; check its settings."
+    fi
+}
+
 cmd_doctor() {
     bad=0
     ok() { say "  ok   $*"; }
@@ -820,6 +868,7 @@ git tuck $VERSION: private backups for files your project does not track
   git tuck log [-n N]            show backup history
   git tuck computers             show which computers have backups
   git tuck restore [computer] [path...] [--from YYYY-MM-DD] [--overwrite]
+  git tuck seal [--yes]          replace old backups with one encrypted backup
   git tuck doctor                find problems and how to fix them
   git tuck uninstall [--unhide] [--all]
 HELP
@@ -835,7 +884,7 @@ esac
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 [ -z "${GIT_PREFIX:-}" ] || cd "$GIT_PREFIX" || exit 1
 case $cmd in
-    setup|init|add|remove|list|status|log|computers|restore|doctor|uninstall) "cmd_$cmd" "$@" ;;
+    setup|init|add|remove|list|status|log|computers|restore|seal|doctor|uninstall) "cmd_$cmd" "$@" ;;
     push) cmd_push "$@" ;;
     -m) cmd_push -m "$@" ;;
     help|-h|--help) usage ;;

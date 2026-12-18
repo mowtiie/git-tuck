@@ -137,6 +137,26 @@ if command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1; then
     mv "$T/key.saved" "$HOME/.git-tuck/key.txt"
     check "backup works once the key is back" git tuck
 
+    new_computer seal1
+    check "setup without encryption for seal" sh -c "printf 'pc1\nAGENTS.md\n\n\n' | sh '$SOURCE' setup '$T/seal.git'"
+    git init -q "$T/seal app" && cd "$T/seal app" || exit 1
+    echo "SEAL-4410 one" > AGENTS.md
+    git tuck init >/dev/null 2>&1
+    check "plain first backup" git tuck
+    echo "SEAL-4410 two" >> AGENTS.md
+    check "plain second backup" git tuck
+    check "seal needs encryption" not git tuck seal --yes
+    check "turn encryption on" sh -c "printf 'pc1\n\n\ny\n\n' | sh '$SOURCE' setup '$T/seal.git'"
+    check "plain history is readable before sealing" sh -c "git --git-dir='$T/seal.git' cat-file --batch-all-objects --batch | grep -aq SEAL-4410"
+    check "cancelled seal changes nothing" sh -c "printf 'no\n' | git tuck seal; test \"\$(git tuck log | wc -l | tr -d ' ')\" = 3"
+    check "seal" git tuck seal --yes
+    check "history is one backup" test "$(commits)" = 1
+    check "no plain text left in the destination" sh -c "! git --git-dir='$T/seal.git' cat-file --batch-all-objects --batch | grep -aq SEAL-4410"
+    rm AGENTS.md
+    check "sealed backup restores" git tuck restore
+    check "restored file is complete" grep -q two AGENTS.md
+    check "backup after sealing" git tuck
+
     new_computer enc2
     check "setup on a second computer with the copied key" sh -c "printf 'pc2\nAGENTS.md\n\ny\n$T/enc1/.git-tuck/key.txt\n' | sh '$SOURCE' setup '$T/enc.git'"
     git init -q "$T/enc2/app" && cd "$T/enc2/app" || exit 1
