@@ -54,6 +54,8 @@ EXPECT="FIX"; check "doctor reports problems" has git tuck doctor
 mv "$T/offline.git" "$T/remote.git"
 check "push catches up" git tuck
 check "doctor passes" git tuck doctor
+check "setup can clear the blocked words" sh -c "printf '\n\nnone\n\n' | sh '$SOURCE' setup '$T/remote.git'"
+check "cleared words no longer block" not git config --global --get tuck.block
 
 git init -q "$T/other/my app" && cd "$T/other/my app" || exit 1
 check "duplicate project name is refused" not git tuck init

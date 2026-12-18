@@ -23,6 +23,29 @@ say() { printf '%s\n' "$*"; }
 warn() { printf 'tuck: %s\n' "$*" >&2; }
 die() { warn "$*"; exit 1; }
 
+# Colour and symbols only on a terminal, and never when NO_COLOR is set.
+ui_init() {
+    BOLD='' DIM='' GREEN='' RED='' RESET='' OK=ok BAD=FAIL
+    [ -t 1 ] || return 0
+    if [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+        BOLD=$(printf '\033[1m') DIM=$(printf '\033[2m') GREEN=$(printf '\033[32m')
+        RED=$(printf '\033[31m') RESET=$(printf '\033[0m')
+    fi
+    case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
+        *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) OK='✓' BAD='✗' ;;
+        *) [ -z "${WT_SESSION:-}" ] || { OK='✓' BAD='✗'; } ;;
+    esac
+}
+
+step() { printf '\n%s%s%s\n' "$BOLD" "$1" "$RESET"; }
+hint() { printf '%s%s%s\n' "$DIM" "$*" "$RESET"; }
+
+summary_row() {
+    printf '  %-12s %s' "$1" "${2:-(none)}"
+    if [ -n "$RERUN" ] && [ "${2:-}" != "${3:-}" ]; then printf ' %s(changed)%s' "$DIM" "$RESET"; fi
+    printf '\n'
+}
+
 gcfg() { git config --global --get "$1" 2>/dev/null; }
 store() { git --git-dir="$STORE" "$@"; }
 work() { git --git-dir="$STORE" --work-tree="$ROOT" -c core.quotepath=false "$@"; }
@@ -360,9 +383,9 @@ block_pattern() {
 }
 
 setup_encryption() {
-    current=
+    current=n
     ! encrypting || current=y
-    ask "Encrypt backups with age? (y/N)" "$current"
+    ask "Encrypt backups with age? (y/n)" "$current"
     case $REPLY in
         [Yy]*) ;;
         *) git config --global tuck.encrypt false; return 0 ;;
@@ -389,16 +412,32 @@ setup_encryption() {
 }
 
 cmd_setup() {
+    ui_init
     url=${1:-}
+    old_url=$(store remote get-url origin 2>/dev/null)
+    old_computer=$(gcfg tuck.computer)
+    old_defaults=$(gcfg tuck.defaults)
+    old_words=$(gcfg tuck.blockwords)
+    if encrypting; then old_encryption=on; else old_encryption=off; fi
+    RERUN=
+    [ -z "$old_url" ] || RERUN=1
+
+    printf '%sgit tuck %s: setup%s\n' "$BOLD" "$VERSION" "$RESET"
+    [ -z "$RERUN" ] || hint "Already set up. Press Enter to keep each current answer."
+
+    step "1/5  Destination"
+    hint "A private repository URL, or a folder (USB drive, server share)."
     if [ -z "$url" ]; then
-        say "Where should backups go? A private repository URL, or a folder (USB drive, server share)."
-        ask "Destination" "$(store remote get-url origin 2>/dev/null)"
+        ask "Destination" "$old_url"
         url=$REPLY
+    else
+        say "  $url"
     fi
     [ -n "$url" ] || die "a destination is required"
 
+    hosted=
     case $url in
-        *://*|*@*:*) ;;
+        *://*|*@*:*) hosted=1 ;;
         *)
             url=$(printf '%s' "$url" | tr '\\' '/')
             # shellcheck disable=SC2088
@@ -412,22 +451,40 @@ cmd_setup() {
             ;;
     esac
 
-    say "Testing the connection..."
-    git ls-remote "$url" >/dev/null || die "cannot reach $url. Check that the repository exists and you are signed in."
+    printf 'Checking the destination... '
+    if err=$(git ls-remote "$url" 2>&1 >/dev/null); then
+        printf '%s%s%s reachable\n' "$GREEN" "$OK" "$RESET"
+    else
+        printf '%s%s%s\n' "$RED" "$BAD" "$RESET"
+        [ -z "$err" ] || warn "$err"
+        die "cannot reach $url. Check that the repository exists and you are signed in."
+    fi
+    [ -z "$hosted" ] || hint "Make sure this repository is private: backups are only as safe as where they go."
 
-    ask "Name for this computer" "$(gcfg tuck.computer || clean_name "$(hostname)")"
+    step "2/5  This computer"
+    hint "A short name that tells your computers apart in the backup."
+    ask "Name" "${old_computer:-$(clean_name "$(hostname)")}"
     computer=$(clean_name "$REPLY")
     [ -n "$computer" ] || die "that computer name has no usable characters"
+    [ "$computer" = "$REPLY" ] || hint "Using the name '$computer'."
 
-    say "Files and folders to tuck in every project, separated by spaces."
-    ask "Defaults (optional)" "$(gcfg tuck.defaults)"
+    step "3/5  Files in every project"
+    hint "Files and folders to tuck in each project, separated by spaces (for example: CLAUDE.md .claude). Optional."
+    ask "Defaults" "$old_defaults"
     defaults=$REPLY
 
-    say "Tool or bot names to keep out of commit messages, separated by commas."
-    ask "Blocked words (optional, Enter keeps the current rule)"
-    pattern=$(block_pattern "$REPLY")
+    step "4/5  Commit messages"
+    hint "Tool or bot names to keep out of commit messages, separated by commas (for example: claude, copilot). Optional."
+    [ -z "$old_words" ] || hint "Enter keeps the current words. Type none to clear them."
+    ask "Blocked words" "$old_words"
+    words=$REPLY
+    clear_words=
+    case $words in none|None|NONE) words='' clear_words=1 ;; esac
+    pattern=$(block_pattern "$words")
 
     mkdir -p "$TUCK_HOME" || die "cannot create $TUCK_HOME"
+    step "5/5  Encryption"
+    hint "Optional. Needs age. Files are encrypted before they leave this computer."
     setup_encryption
     [ -d "$STORE" ] || git init --quiet --bare "$STORE" || die "cannot create the local store"
     store config core.autocrlf false
@@ -439,9 +496,26 @@ cmd_setup() {
 
     git config --global tuck.computer "$computer"
     git config --global tuck.defaults "$defaults"
-    [ -z "$pattern" ] || git config --global tuck.block "$pattern"
+    if [ -n "$clear_words" ]; then
+        git config --global --unset tuck.block 2>/dev/null
+        git config --global --unset tuck.blockwords 2>/dev/null
+    elif [ -n "$pattern" ]; then
+        git config --global tuck.block "$pattern"
+        git config --global tuck.blockwords "$words"
+    fi
     git config --global alias.tuck "!sh \"$(native_path "$TUCK_HOME")/git-tuck\""
-    say "Done. Now, inside a project, run: git tuck init"
+
+    new_words=$(gcfg tuck.blockwords)
+    shown_words=$new_words
+    [ -n "$shown_words" ] || ! gcfg tuck.block >/dev/null || shown_words="(an earlier rule)"
+    if encrypting; then new_encryption=on; else new_encryption=off; fi
+    if [ -n "$RERUN" ]; then step "Updated"; else step "Done"; fi
+    summary_row Destination "$url" "$old_url"
+    summary_row Computer "$computer" "$old_computer"
+    summary_row Defaults "$defaults" "$old_defaults"
+    summary_row Blocked "$shown_words" "$old_words"
+    summary_row Encryption "$new_encryption" "$old_encryption"
+    printf '\nNext, inside a project: %sgit tuck init%s\n' "$BOLD" "$RESET"
 }
 
 candidates() {
