@@ -22,7 +22,7 @@ git tuck init
 git tuck
 ```
 
-After that, every commit backs up automatically.
+`init` backs up the files you pick. Run `git tuck` after adding more, and after that every commit backs up automatically.
 
 | Command | Purpose |
 |---|---|
@@ -34,7 +34,7 @@ After that, every commit backs up automatically.
 
 ## Encryption
 
-Optional, and needs [age](https://github.com/FiloSottile/age#installation). Answer `y` to "Encrypt backups" in `setup`, before your first backup.
+Optional, and needs [age](https://github.com/FiloSottile/age#installation). Answer `y` to "Encrypt backups" in `setup`.
 
 - Tuck creates a key at `~/.git-tuck/key.txt`. **Keep a copy of it (a password manager works). Without it, backups cannot be restored.**
 - On another computer, give `setup` the path to that key file.
