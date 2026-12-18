@@ -35,6 +35,33 @@ clean_name() {
         sed -e 's/\.\.*/./g' -e 's/^[.-]*//' -e 's/[.-]*$//' -e 's/\.lock$/-lock/'
 }
 
+is_absolute() {
+    case $1 in /*|[A-Za-z]:*) return 0 ;; esac
+    return 1
+}
+
+# Git prints some paths relative to the project root and some absolute.
+absolute_path() {
+    if is_absolute "$1"; then printf '%s' "$1"; else printf '%s' "$ROOT/$1"; fi
+}
+
+native_path() {
+    if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi
+}
+
+# Moves FILE.tucktmp over FILE, keeping FILE's permissions.
+replace_from_tmp() {
+    cat "$1.tucktmp" > "$1"
+    rm -f "$1.tucktmp"
+}
+
+# Reads a "mode blob stage" index entry into $mode and $blob.
+parse_index_entry() {
+    mode=${1%% *}
+    blob=${1#* }
+    blob=${blob%% *}
+}
+
 ask() {
     printf '%s' "$1" >&2
     [ -n "${2:-}" ] && printf ' [%s]' "$2" >&2
@@ -84,9 +111,7 @@ paths() { [ -f "$LIST" ] && tr -d '\r' < "$LIST" | sed -e '/^#/d' -e '/^$/d'; }
 # Turns a path typed by the user into one relative to the project root.
 rel_path() {
     p=$(printf '%s' "$1" | tr '\\' '/')
-    case $p in
-        /*|[A-Za-z]:*) die "use a path relative to the project: $1" ;;
-    esac
+    ! is_absolute "$p" || die "use a path relative to the project: $1"
     p=${p#./}
     p=${p%/}
     p="${GIT_PREFIX:-}$p"
@@ -101,13 +126,11 @@ is_tracked() { [ -n "$(git -C "$ROOT" ls-files -- ":(literal)$1" | head -n 1)" ]
 
 strip_block() {
     [ -f "$1" ] || return 0
-    sed "/^$BEGIN_MARK\$/,/^$END_MARK\$/d" "$1" > "$1.tucktmp" && cat "$1.tucktmp" > "$1"
-    rm -f "$1.tucktmp"
+    sed "/^$BEGIN_MARK\$/,/^$END_MARK\$/d" "$1" > "$1.tucktmp" && replace_from_tmp "$1"
 }
 
 exclude_file() {
-    f=$(git -C "$ROOT" rev-parse --git-path info/exclude)
-    case $f in /*|[A-Za-z]:*) printf '%s' "$f" ;; *) printf '%s' "$ROOT/$f" ;; esac
+    absolute_path "$(git -C "$ROOT" rev-parse --git-path info/exclude)"
 }
 
 write_exclude() {
@@ -124,8 +147,7 @@ write_exclude() {
 }
 
 hooks_dir() {
-    d=$(git -C "$ROOT" rev-parse --git-path hooks)
-    case $d in /*|[A-Za-z]:*) printf '%s' "$d" ;; *) printf '%s' "$ROOT/$d" ;; esac
+    absolute_path "$(git -C "$ROOT" rev-parse --git-path hooks)"
 }
 
 install_hooks() {
@@ -155,8 +177,7 @@ install_hooks() {
             say "$END_MARK"
             tail -n +2 "$f"
         } > "$f.tucktmp"
-        cat "$f.tucktmp" > "$f"
-        rm -f "$f.tucktmp"
+        replace_from_tmp "$f"
         chmod +x "$f"
     done
 }
@@ -201,9 +222,7 @@ encrypt_index() {
     : > "$tmp/enc-info"
     ENC_CACHE="$TUCK_HOME/enc-cache-$(key_id)"
     while IFS="$TAB" read -r info file; do
-        mode=${info%% *}
-        blob=${info#* }
-        blob=${blob%% *}
+        parse_index_entry "$info"
         enc=$(encrypt_blob "$blob" "$tmp/enc") || { warn "could not encrypt $file"; return 1; }
         printf '%s %s\t%s\n' "$mode" "$enc" "$file$ENC_SUFFIX" >> "$tmp/enc-info"
     done < "$tmp/files"
@@ -217,6 +236,8 @@ encrypt_index() {
 snapshot_tree() {
     if encrypting && ! encryption_ready; then return 1; fi
     tmp=$(mktemp -d) || die "cannot create a temporary folder"
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' INT TERM
     export GIT_INDEX_FILE="$tmp/index"
     { say "$LIST_FILE"; paths; } | while IFS= read -r p; do
         [ -e "$ROOT/$p" ] || continue
@@ -224,9 +245,7 @@ snapshot_tree() {
     done
     work ls-files -s > "$tmp/files"
     while IFS="$TAB" read -r info file; do
-        mode=${info%% *}
-        blob=${info#* }
-        blob=${blob%% *}
+        parse_index_entry "$info"
         reason=
         if [ "$mode" = 160000 ]; then
             reason="nested Git repository"
@@ -382,13 +401,14 @@ cmd_setup() {
         *://*|*@*:*) ;;
         *)
             url=$(printf '%s' "$url" | tr '\\' '/')
+            # shellcheck disable=SC2088
             case $url in "~/"*) url="$HOME/${url#??}" ;; esac
             if [ ! -e "$url" ] || { [ -d "$url" ] && [ -z "$(ls -A "$url")" ]; }; then
                 git init --quiet --bare "$url" || die "cannot create $url"
                 say "Created a new backup repository at $url"
             fi
             url=$(cd "$url" && pwd) || die "cannot open that folder"
-            command -v cygpath >/dev/null 2>&1 && url=$(cygpath -m "$url")
+            url=$(native_path "$url")
             ;;
     esac
 
@@ -420,9 +440,7 @@ cmd_setup() {
     git config --global tuck.computer "$computer"
     git config --global tuck.defaults "$defaults"
     [ -z "$pattern" ] || git config --global tuck.block "$pattern"
-    home=$TUCK_HOME
-    command -v cygpath >/dev/null 2>&1 && home=$(cygpath -m "$home")
-    git config --global alias.tuck "!sh \"$home/git-tuck\""
+    git config --global alias.tuck "!sh \"$(native_path "$TUCK_HOME")/git-tuck\""
     say "Done. Now, inside a project, run: git tuck init"
 }
 
@@ -483,6 +501,7 @@ cmd_init() {
     install_hooks
     say "Tucked project '$NAME' on '$COMPUTER'."
     cmd_list
+    if [ -t 0 ] && [ -n "$(paths)" ]; then (cmd_push) || true; fi
 }
 
 cmd_add() {
@@ -554,20 +573,24 @@ computers_of() {
     [ -z "$heads" ] || printf '%s\n' "$heads" | sed "s|.*refs/heads/$NAME/||"
 }
 
+need_backups() {
+    found=$(computers_of) || exit 1
+    [ -n "$found" ] || die "no backups of '$NAME' yet. If it was saved under another name, add --name NAME"
+}
+
 cmd_computers() {
     [ "${1:-}" = --name ] && NAME_ARG=${2:?--name needs a value}
     load_project
-    found=$(computers_of) || exit 1
-    [ -n "$found" ] || die "no backups of '$NAME' yet. If it was saved under another name, add --name NAME"
+    need_backups
     say "Backups of '$NAME':"
     printf '%s\n' "$found" | sed 's/^/  /'
 }
 
-cmd_restore() {
-    computer= date= overwrite= only=
+parse_restore_args() {
+    computer='' from_date='' overwrite='' only=''
     while [ $# -gt 0 ]; do
         case $1 in
-            --from) date=${2:?--from needs a date, YYYY-MM-DD}; shift ;;
+            --from) from_date=${2:?--from needs a date, YYYY-MM-DD}; shift ;;
             --name) NAME_ARG=${2:?--name needs a value}; shift ;;
             --computer) computer=${2:?--computer needs a name}; shift ;;
             --overwrite) overwrite=1 ;;
@@ -577,42 +600,97 @@ cmd_restore() {
         esac
         shift
     done
-    load_project
-    found=$(computers_of) || exit 1
-    [ -n "$found" ] || die "no backups of '$NAME' yet. If it was saved under another name, add --name NAME"
+}
 
+# Chooses which computer's backup to restore from, using $found and $only.
+pick_source() {
     # A first argument that names a computer is the source, anything else is a file.
     first=$(printf '%s' "$only" | head -n 1)
     if [ -z "$computer" ] && [ -n "$first" ] && printf '%s\n' "$found" | grep -Fxq -e "$first"; then
         computer=$first
         only=$(printf '%s' "$only" | tail -n +2)
     fi
-    if [ -z "$computer" ]; then
-        if printf '%s\n' "$found" | grep -Fxq -e "$COMPUTER"; then
-            computer=$COMPUTER
-        elif [ "$(printf '%s\n' "$found" | wc -l)" -eq 1 ]; then
-            computer=$found
-        else
-            die "several computers have backups. Choose one: git tuck restore <computer> ($(printf '%s' "$found" | tr '\n' ' '))"
-        fi
+    [ -z "$computer" ] || return 0
+    if printf '%s\n' "$found" | grep -Fxq -e "$COMPUTER"; then
+        computer=$COMPUTER
+    elif [ "$(printf '%s\n' "$found" | wc -l)" -eq 1 ]; then
+        computer=$found
+    else
+        die "several computers have backups. Choose one: git tuck restore <computer> ($(printf '%s' "$found" | tr '\n' ' '))"
     fi
-    source="$NAME/$computer"
-    fetch_branch "$source" || die "no backup from '$computer'. See: git tuck computers"
-    rev="refs/remotes/origin/$source"
-    if [ -n "$date" ]; then
-        printf '%s' "$date" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' || die "write the date as YYYY-MM-DD"
-        rev=$(store rev-list -n 1 --until="$date 23:59:59" "$rev")
-        [ -n "$rev" ] || die "no backup on or before $date"
-    fi
+}
 
+# Sets $rev to the backup to restore: the latest, or the last one on or before $from_date.
+pick_revision() {
+    fetch_branch "$NAME/$computer" || die "no backup from '$computer'. See: git tuck computers"
+    rev="refs/remotes/origin/$NAME/$computer"
+    [ -n "$from_date" ] || return 0
+    printf '%s' "$from_date" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' || die "write the date as YYYY-MM-DD"
+    rev=$(store rev-list -n 1 --until="$from_date 23:59:59" "$rev")
+    [ -n "$rev" ] || die "no backup on or before $from_date"
+}
+
+# Sets $wanted to the requested paths, one per line, or nothing for a full restore.
+pick_wanted() {
     wanted=
-    if [ -n "$only" ]; then
-        wanted=$(printf '%s\n' "$only" | while IFS= read -r p; do
-            [ -z "$p" ] && continue
-            rel_path "$p" || exit 1
-            echo
-        done) || exit 1
+    [ -n "$only" ] || return 0
+    wanted=$(printf '%s\n' "$only" | while IFS= read -r p; do
+        [ -z "$p" ] && continue
+        rel=$(rel_path "$p") || exit 1
+        say "$rel"
+    done) || exit 1
+}
+
+# Restores one entry of the backup. Counts into $count, $kept and $matched.
+restore_entry() {
+    mode=$1 blob=$2 file=$3
+    if [ -n "$encrypted" ]; then
+        [ "$file" = "$MARKER_FILE" ] && return 0
+        case $file in
+            *"$ENC_SUFFIX") file=${file%"$ENC_SUFFIX"} ;;
+            *) warn "skipped unexpected file: $file"; return 0 ;;
+        esac
     fi
+    if [ -n "$wanted" ]; then
+        printf '%s\n' "$wanted" | F="$file" awk '$0 == ENVIRON["F"] || index(ENVIRON["F"], $0 "/") == 1 { ok = 1 } END { exit !ok }' || return 0
+    fi
+    matched=$((matched + 1))
+    case "/$file/" in */../*|*/.git/*) warn "skipped unsafe path: $file"; return 0 ;; esac
+    [ "$mode" = 120000 ] && { warn "skipped symbolic link: $file"; return 0; }
+    dest="$ROOT/$file"
+    if [ -n "$encrypted" ]; then
+        store cat-file blob "$blob" | age -d -i "$KEY_FILE" > "$tmp/blob" 2>/dev/null ||
+            die "cannot decrypt $file. Is this the key that made the backup? Compare with: git tuck doctor"
+    else
+        store cat-file blob "$blob" > "$tmp/blob" || die "the backup is damaged: $file"
+    fi
+    if [ -e "$dest" ]; then
+        cmp -s "$tmp/blob" "$dest" && return 0
+        if [ "$file" = "$LIST_FILE" ]; then
+            tr -d '\r' < "$tmp/blob" | while IFS= read -r p; do
+                [ -z "$p" ] || add_to_list "$p"
+            done
+            return 0
+        fi
+        if [ -z "$overwrite" ]; then
+            kept=$((kept + 1))
+            say "kept your $file (differs from the backup)"
+            return 0
+        fi
+        mkdir -p "$(dirname "$saved_dir/$file")" && cp "$dest" "$saved_dir/$file" || die "cannot save a copy of $file"
+    fi
+    mkdir -p "$(dirname "$dest")" && cp "$tmp/blob" "$dest" || die "cannot write $file"
+    [ "$mode" = 100755 ] && chmod +x "$dest"
+    count=$((count + 1))
+}
+
+cmd_restore() {
+    parse_restore_args "$@"
+    load_project
+    need_backups
+    pick_source
+    pick_revision
+    pick_wanted
 
     encrypted=
     if [ -n "$(store ls-tree --name-only "$rev" -- "$MARKER_FILE")" ]; then
@@ -621,56 +699,18 @@ cmd_restore() {
     fi
 
     tmp=$(mktemp -d) || die "cannot create a temporary folder"
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' INT TERM
     store -c core.quotepath=false ls-tree -r "$rev" > "$tmp/files"
-    saved="$TUCK_HOME/saved/$(date +%Y%m%d-%H%M%S)-$$"
+    saved_dir="$TUCK_HOME/saved/$(date +%Y%m%d-%H%M%S)-$$"
     count=0 kept=0 matched=0
     while IFS="$TAB" read -r info file; do
-        mode=${info%% *}
-        blob=${info##* }
-        if [ -n "$encrypted" ]; then
-            [ "$file" = "$MARKER_FILE" ] && continue
-            case $file in
-                *"$ENC_SUFFIX") file=${file%"$ENC_SUFFIX"} ;;
-                *) warn "skipped unexpected file: $file"; continue ;;
-            esac
-        fi
-        if [ -n "$wanted" ]; then
-            printf '%s\n' "$wanted" | F="$file" awk '$0 == ENVIRON["F"] || index(ENVIRON["F"], $0 "/") == 1 { ok = 1 } END { exit !ok }' || continue
-        fi
-        matched=$((matched + 1))
-        case "/$file/" in */../*|*/.git/*) warn "skipped unsafe path: $file"; continue ;; esac
-        [ "$mode" = 120000 ] && { warn "skipped symbolic link: $file"; continue; }
-        dest="$ROOT/$file"
-        if [ -n "$encrypted" ]; then
-            store cat-file blob "$blob" | age -d -i "$KEY_FILE" > "$tmp/blob" 2>/dev/null ||
-                die "cannot decrypt $file. Is this the key that made the backup? Compare with: git tuck doctor"
-        else
-            store cat-file blob "$blob" > "$tmp/blob" || die "the backup is damaged: $file"
-        fi
-        if [ -e "$dest" ]; then
-            cmp -s "$tmp/blob" "$dest" && continue
-            if [ "$file" = "$LIST_FILE" ]; then
-                tr -d '\r' < "$tmp/blob" | while IFS= read -r p; do
-                    [ -z "$p" ] || add_to_list "$p"
-                done
-                continue
-            fi
-            if [ -z "$overwrite" ]; then
-                kept=$((kept + 1))
-                say "kept your $file (differs from the backup)"
-                continue
-            fi
-            mkdir -p "$(dirname "$saved/$file")" && cp "$dest" "$saved/$file" || die "cannot save a copy of $file"
-        fi
-        mkdir -p "$(dirname "$dest")" && cp "$tmp/blob" "$dest" || die "cannot write $file"
-        [ "$mode" = 100755 ] && chmod +x "$dest"
-        count=$((count + 1))
+        restore_entry "${info%% *}" "${info##* }" "$file"
     done < "$tmp/files"
-    rm -rf "$tmp"
     [ -z "$wanted" ] || [ "$matched" -gt 0 ] || die "that file is not in the backup"
 
     # Only a full restore of the latest backup may continue this computer's history.
-    if [ "$computer" = "$COMPUTER" ] && [ -z "$wanted$date" ]; then
+    if [ "$computer" = "$COMPUTER" ] && [ -z "$wanted$from_date" ]; then
         store update-ref "refs/heads/$BRANCH" "$rev"
     fi
     set -f
@@ -681,7 +721,7 @@ cmd_restore() {
     install_hooks
     say "Restored $count file(s) from '$computer'."
     [ "$kept" = 0 ] || say "$kept file(s) were not replaced. Add --overwrite to replace them; a copy is kept."
-    [ ! -d "$saved" ] || say "Your previous versions are in $saved"
+    [ ! -d "$saved_dir" ] || say "Your previous versions are in $saved_dir"
 }
 
 cmd_doctor() {
@@ -737,7 +777,7 @@ cmd_doctor() {
 }
 
 cmd_uninstall() {
-    unhide= all=
+    unhide='' all=''
     for a in "$@"; do
         case $a in
             --unhide) unhide=1 ;;

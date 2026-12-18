@@ -24,6 +24,9 @@ jobs:
           gh release download v1.4.0 -R FiloSottile/age -p 'age-v1.4.0-windows-amd64.zip' -D $env:RUNNER_TEMP
           Expand-Archive "$env:RUNNER_TEMP\age-v1.4.0-windows-amd64.zip" -DestinationPath "$env:RUNNER_TEMP\age"
           Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\age\age"
+      - name: Lint (Linux)
+        if: runner.os == 'Linux'
+        run: shellcheck -S warning -s sh git-tuck test.sh
       - run: age --version
         shell: bash
       - run: sh test.sh
